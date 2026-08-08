@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>algoart — Phase 0 spike</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #07070a; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #cfd2da; background: rgba(8,8,12,.78); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,.10); border-radius: 8px;
+    padding: 10px 13px; white-space: pre; pointer-events: none;
+    min-width: 300px;
+  }
+  #hud b { color: #fff; font-weight: 600; }
+  .ok   { color: #7ee787; }
+  .warn { color: #f0c674; }
+  .bad  { color: #ff7b72; }
+  .dim  { color: #7b7f8a; }
+  #fail {
+    position: fixed; inset: 0; display: none; place-items: center; z-index: 20;
+    background: #07070a; padding: 40px;
+    font: 14px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; color: #cfd2da;
+  }
+  #fail div { max-width: 620px; }
+  #fail h1 { font-size: 15px; color: #ff7b72; margin: 0 0 12px; }
+  #fail code { color: #7ee787; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">initialising…</div>
+<div id="fail"><div>
+  <h1>WebGPU unavailable</h1>
+  <p id="failmsg"></p>
+  <p class="dim">This is the finding, not a bug. Roughly 17% of browsers lack WebGPU
+  as of mid-2026 — Linux, Intel Macs, and Android have no stable support. Record which
+  machine this is and move on.</p>
+</div></div>
+
+<script type="module">
+import { COMPUTE_WGSL, RENDER_WGSL } from './physarum.wgsl.js';
+
+// ───────────────────────────────────────────────────────── config ──
+const q = new URLSearchParams(location.search);
+const num  = (k, d) => { const v = parseFloat(q.get(k)); return Number.isFinite(v) ? v : d; };
+
+const CFG = {
+  agents  : Math.max(1, Math.floor(num('n', 1_000_000))),
+  width   : Math.floor(num('w', 1920)),
+  height  : Math.floor(num('h', 1080)),
+  // "Branching Networks" preset — Computational Aesthetics §1.
+  // Treated as a starting point, not truth: the corpus contradicts itself on decay
+  // (0.75 "stable baseline" vs 0.90–0.96), so this needs empirical retuning later.
+  sensorAngle : num('sa', 22.5) * Math.PI / 180,
+  sensorDist  : num('sd', 9.0),
+  rotAngle    : num('ra', 22.5) * Math.PI / 180,
+  moveDist    : num('md', 1.0),
+  decay       : num('decay', 0.92),
+  deposit     : num('dep', 0.08),
+  exposure    : num('exp', 1.6),
+  warmup      : num('warmup', 10),   // seconds before min-FPS starts counting
+};
+
+const hud  = document.getElementById('hud');
+const fail = document.getElementById('fail');
+
+function die(msg) {
+  document.getElementById('failmsg').textContent = msg;
+  fail.style.display = 'grid';
+  hud.style.display = 'none';
+}
+
+// ───────────────────────────────────────────────────────── init ──
+async function main() {
+  if (!navigator.gpu) {
+    die('navigator.gpu is undefined — this browser has no WebGPU at all.');
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) {
+    die('requestAdapter() returned null — WebGPU present but no usable adapter.');
+    return;
+  }
+
+  const L = adapter.limits;
+  const device = await adapter.requestDevice({
+    requiredLimits: {
+      maxStorageBufferBindingSize   : L.maxStorageBufferBindingSize,
+      maxBufferSize                 : L.maxBufferSize,
+      maxComputeWorkgroupsPerDimension: L.maxComputeWorkgroupsPerDimension,
+    },
+  });
+  device.lost.then(info => die(`Device lost: ${info.reason} — ${info.message}`));
+
+  const info = adapter.info ?? {};
+  const adapterLabel = [info.vendor, info.architecture, info.device].filter(Boolean).join(' / ')
+    || '(adapter info withheld by browser)';
+
+  // ── clamp agent count to what the device can actually bind ──
+  const AGENT_BYTES = 16;
+  const maxAgents = Math.floor(
+    Math.min(L.maxStorageBufferBindingSize, L.maxBufferSize) / AGENT_BYTES
+  );
+  const clamped = CFG.agents > maxAgents;
+  const N = Math.min(CFG.agents, maxAgents);
+
+  const W = CFG.width, H = CFG.height;
+  const trailBytes = W * H * 4;
+  if (trailBytes > L.maxStorageBufferBindingSize) {
+    die(`Trail map ${W}×${H} needs ${(trailBytes/1e6).toFixed(0)}MB but ` +
+        `maxStorageBufferBindingSize is ${(L.maxStorageBufferBindingSize/1e6).toFixed(0)}MB.`);
+    return;
+  }
+
+  // ── canvas ──
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const resize = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    canvas.width  = Math.floor(innerWidth  * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+  };
+  resize();
+  addEventListener('resize', resize);
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+
+  // ── buffers ──
+  const S = GPUBufferUsage.STORAGE;
+  const agentBuf = device.createBuffer({
+    size: N * AGENT_BYTES, usage: S | GPUBufferUsage.COPY_DST,
+  });
+  const trailA = device.createBuffer({ size: trailBytes, usage: S | GPUBufferUsage.COPY_DST });
+  const trailB = device.createBuffer({ size: trailBytes, usage: S | GPUBufferUsage.COPY_DST });
+
+  const paramBuf = device.createBuffer({
+    size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const pBytes = new ArrayBuffer(48);
+  const pU32 = new Uint32Array(pBytes);
+  const pF32 = new Float32Array(pBytes);
+
+  // ── seed agents in a centred disc, uploaded in chunks so we never hold a
+  //    160MB typed array for large N ──
+  {
+    const CHUNK = 1 << 18;                       // 262,144 agents = 4MB
+    const buf = new Float32Array(CHUNK * 4);
+    const cx = W / 2, cy = H / 2;
+    const R  = Math.min(W, H) * 0.32;
+    let done = 0;
+    while (done < N) {
+      const count = Math.min(CHUNK, N - done);
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.sqrt(Math.random()) * R;
+        buf[i * 4 + 0] = cx + Math.cos(a) * r;
+        buf[i * 4 + 1] = cy + Math.sin(a) * r;
+        buf[i * 4 + 2] = Math.random() * Math.PI * 2;
+        buf[i * 4 + 3] = 0;
+      }
+      device.queue.writeBuffer(
+        agentBuf, done * AGENT_BYTES, buf.buffer, 0, count * AGENT_BYTES
+      );
+      done += count;
+    }
+  }
+
+  // ── pipelines ──
+  const computeMod = device.createShaderModule({ code: COMPUTE_WGSL });
+  const renderMod  = device.createShaderModule({ code: RENDER_WGSL  });
+
+  // Explicit layouts, NOT layout:'auto'. Auto-layout derives a layout containing
+  // only the bindings a given entry point actually references — updateAgents never
+  // touches `dst`, diffuse never touches `agents` — so one shared bind group is
+  // rejected by both. An explicit layout may declare bindings a shader ignores.
+  const CS = GPUShaderStage.COMPUTE;
+  const computeBGL = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: CS, buffer: { type: 'storage' } },
+      { binding: 1, visibility: CS, buffer: { type: 'storage' } },
+      { binding: 2, visibility: CS, buffer: { type: 'storage' } },
+      { binding: 3, visibility: CS, buffer: { type: 'uniform' } },
+    ],
+  });
+  const renderBGL = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  });
+
+  const agentPipe = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [computeBGL] }),
+    compute: { module: computeMod, entryPoint: 'updateAgents' },
+  });
+  const diffusePipe = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [computeBGL] }),
+    compute: { module: computeMod, entryPoint: 'diffuse' },
+  });
+  const renderPipe = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [renderBGL] }),
+    vertex:   { module: renderMod, entryPoint: 'vsMain' },
+    fragment: { module: renderMod, entryPoint: 'fsMain', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const computeBG = (src, dst) => device.createBindGroup({
+    layout: computeBGL,
+    entries: [
+      { binding: 0, resource: { buffer: agentBuf } },
+      { binding: 1, resource: { buffer: src } },
+      { binding: 2, resource: { buffer: dst } },
+      { binding: 3, resource: { buffer: paramBuf } },
+    ],
+  });
+  const renderBG = (trail) => device.createBindGroup({
+    layout: renderBGL,
+    entries: [
+      { binding: 0, resource: { buffer: trail } },
+      { binding: 1, resource: { buffer: paramBuf } },
+    ],
+  });
+
+  // one bind group per phase now serves both compute pipelines
+  const stepBGs   = [computeBG(trailA, trailB), computeBG(trailB, trailA)];
+  // diffuse writes dst; that is what we display
+  const renderBGs = [renderBG(trailB), renderBG(trailA)];
+
+  // ── dispatch geometry (agent count routinely exceeds the per-dimension cap) ──
+  const maxDim  = L.maxComputeWorkgroupsPerDimension;
+  const wgTotal = Math.ceil(N / 64);
+  const gridX   = Math.min(wgTotal, maxDim);
+  const gridY   = Math.ceil(wgTotal / gridX);
+  const strideX = gridX * 64;
+
+  const dW = Math.ceil(W / 8), dH = Math.ceil(H / 8);
+
+  // ───────────────────────────────────────────── measurement ──
+  let frame = 0, ping = 0;
+  const t0 = performance.now();
+  let winStart = t0, winFrames = 0;
+  let fps1s = 0, minFps = Infinity, warmedAt = null;
+  const recent = [];
+
+  function stats(now) {
+    winFrames++;
+    if (now - winStart >= 1000) {
+      fps1s = (winFrames * 1000) / (now - winStart);
+      winStart = now; winFrames = 0;
+      recent.push(fps1s); if (recent.length > 300) recent.shift();
+
+      const elapsed = (now - t0) / 1000;
+      if (elapsed >= CFG.warmup) {
+        if (warmedAt === null) warmedAt = elapsed;
+        minFps = Math.min(minFps, fps1s);
+      }
+    }
+  }
+
+  const cls = f => f >= 58 ? 'ok' : f >= 45 ? 'warn' : 'bad';
+  const fmt = n => n.toLocaleString('en-US');
+
+  function draw(now) {
+    const elapsed = (now - t0) / 1000;
+    const warm = elapsed >= CFG.warmup;
+    const minTxt = warm && minFps !== Infinity
+      ? `<span class="${cls(minFps)}">${minFps.toFixed(1)}</span>`
+      : `<span class="dim">— (warmup ${Math.max(0, CFG.warmup - elapsed).toFixed(0)}s)</span>`;
+
+    hud.innerHTML =
+`<b>algoart · Phase 0 spike</b>  <span class="dim">throwaway</span>
+
+agents      <b>${fmt(N)}</b>${clamped ? ` <span class="warn">(clamped from ${fmt(CFG.agents)})</span>` : ''}
+trail map   ${W}×${H}  <span class="dim">${(trailBytes/1e6).toFixed(1)}MB ×2</span>
+canvas      ${canvas.width}×${canvas.height}
+
+fps (1s)    <span class="${cls(fps1s)}">${fps1s.toFixed(1)}</span>  <span class="dim">${fps1s > 0 ? (1000/fps1s).toFixed(1) : '—'}ms</span>
+min sustained ${minTxt}
+elapsed     ${elapsed.toFixed(0)}s <span class="dim">/ run 300s for thermal</span>
+
+<span class="dim">${adapterLabel}</span>
+<span class="dim">?n=${fmt(N)}&w=${W}&h=${H}&decay=${CFG.decay}</span>`;
+  }
+
+  // ─────────────────────────────────────────────── bench mode ──
+  // rAF cadence is unusable as a measurement inside an embedded/occluded browser
+  // pane — it throttles to ~0.2–0.5Hz regardless of workload. This path times GPU
+  // work directly: submit K sim steps back-to-back, await onSubmittedWorkDone,
+  // divide. Reports ms per simulation step, excluding present/compositing.
+  function dispatchFor(count) {
+    const wg = Math.ceil(count / 64);
+    const gx = Math.min(wg, maxDim);
+    return { gx, gy: Math.ceil(wg / gx), stride: gx * 64 };
+  }
+
+  function writeParams(count, stride) {
+    pU32[0] = W; pU32[1] = H; pU32[2] = count; pU32[3] = stride;
+    pF32[4]  = CFG.sensorAngle;
+    pF32[5]  = CFG.sensorDist;
+    pF32[6]  = CFG.rotAngle;
+    pF32[7]  = CFG.moveDist;
+    pF32[8]  = CFG.decay;
+    pF32[9]  = CFG.deposit;
+    pF32[10] = frame;
+    pF32[11] = CFG.exposure;
+    device.queue.writeBuffer(paramBuf, 0, pBytes);
+  }
+
+  function simStep(count, d) {
+    writeParams(count, d.stride);
+    const enc = device.createCommandEncoder();
+    const cp = enc.beginComputePass();
+    cp.setPipeline(agentPipe);
+    cp.setBindGroup(0, stepBGs[ping]);
+    cp.dispatchWorkgroups(d.gx, d.gy, 1);
+    cp.setPipeline(diffusePipe);
+    cp.setBindGroup(0, stepBGs[ping]);
+    cp.dispatchWorkgroups(dW, dH, 1);
+    cp.end();
+    device.queue.submit([enc.finish()]);
+    frame++; ping ^= 1;
+  }
+
+  async function benchAt(count, iters) {
+    const d = dispatchFor(count);
+    for (let i = 0; i < 8; i++) simStep(count, d);      // warm
+    await device.queue.onSubmittedWorkDone();
+    const t = performance.now();
+    for (let i = 0; i < iters; i++) simStep(count, d);
+    await device.queue.onSubmittedWorkDone();
+    return (performance.now() - t) / iters;
+  }
+
+  async function runBench() {
+    const counts = [N >> 4, N >> 3, N >> 2, N >> 1, N].filter(c => c >= 1024);
+    const rows = [];
+    hud.textContent = 'benchmarking…';
+    for (const c of counts) {
+      const ms = await benchAt(c, 40);
+      rows.push({ agents: c, msPerStep: +ms.toFixed(3), stepsPer16ms: +(16.7 / ms).toFixed(2) });
+      hud.innerHTML = `<b>bench</b> ${rows.length}/${counts.length}…\n` +
+        rows.map(r => `${r.agents.toLocaleString()}  ${r.msPerStep}ms`).join('\n');
+    }
+    window.__benchResult = { adapter: adapterLabel, map: `${W}x${H}`, rows };
+    const budget = ms => ms <= 8 ? 'ok' : ms <= 16.7 ? 'warn' : 'bad';
+    hud.innerHTML =
+`<b>algoart · Phase 0 bench</b>  <span class="dim">GPU-timed, no present</span>
+
+trail map   ${W}×${H}
+<span class="dim">${adapterLabel}</span>
+
+<span class="dim">agents        ms/step   verdict</span>
+${rows.map(r =>
+  `${String(r.agents.toLocaleString()).padEnd(13)} ${String(r.msPerStep).padStart(7)}   ` +
+  `<span class="${budget(r.msPerStep)}">${budget(r.msPerStep)}</span>`).join('\n')}
+
+<span class="dim">budget: sim must fit well inside 16.7ms with
+render + composite still to pay for.</span>`;
+  }
+
+  if (q.get('bench')) { await runBench(); return; }
+
+  function loop() {
+    const now = performance.now();
+    stats(now);
+
+    pU32[0] = W; pU32[1] = H; pU32[2] = N; pU32[3] = strideX;
+    pF32[4]  = CFG.sensorAngle;
+    pF32[5]  = CFG.sensorDist;
+    pF32[6]  = CFG.rotAngle;
+    pF32[7]  = CFG.moveDist;
+    pF32[8]  = CFG.decay;
+    pF32[9]  = CFG.deposit;
+    pF32[10] = frame;
+    pF32[11] = CFG.exposure;
+    device.queue.writeBuffer(paramBuf, 0, pBytes);
+
+    const enc = device.createCommandEncoder();
+
+    const cp = enc.beginComputePass();
+    cp.setPipeline(agentPipe);
+    cp.setBindGroup(0, stepBGs[ping]);
+    cp.dispatchWorkgroups(gridX, gridY, 1);
+    cp.setPipeline(diffusePipe);
+    cp.setBindGroup(0, stepBGs[ping]);
+    cp.dispatchWorkgroups(dW, dH, 1);
+    cp.end();
+
+    const rp = enc.beginRenderPass({
+      colorAttachments: [{
+        view: ctx.getCurrentTexture().createView(),
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        loadOp: 'clear', storeOp: 'store',
+      }],
+    });
+    rp.setPipeline(renderPipe);
+    rp.setBindGroup(0, renderBGs[ping]);
+    rp.draw(3);
+    rp.end();
+
+    device.queue.submit([enc.finish()]);
+
+    draw(now);
+    frame++;
+    ping ^= 1;
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+main().catch(e => die(String(e && e.message || e)));
+</script>
+</body>
+</html>

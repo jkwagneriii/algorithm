@@ -1,0 +1,17 @@
+/* Design tokens — single source of truth for the look.
+   Never hardcode a hex/size in a component; pull from these vars. */
+:root {
+  --color-bg: #faf8f4;
+  --color-ink: #1c1a17;
+  --color-accent: #b3541e;
+
+  --font-display: system-ui, sans-serif;
+  --font-body: system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", monospace;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 1rem;
+  --space-4: 2rem;
+  --space-5: 4rem;
+}
