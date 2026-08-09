@@ -10,17 +10,23 @@
  * thing those documents contribute.
  */
 
-import type { FlatParams } from '../sim/species';
 import type { RoleMap } from '../color/palette';
+import type { EngineModeId } from '../session';
 
 export interface Plate {
   id: string;
   createdAt: number;
+  /** Which engine family produced this plate. Physarum plates from before this
+   *  field existed decode as 'physarum' — see the loader in useShelf. */
+  modeId?: EngineModeId;
   seed: string;
   speciesId: string;
   paletteId: string;
   roles: RoleMap;
-  params: FlatParams;
+  /** Mode-shaped parameter map. Physarum plates carry FlatParams keys;
+   *  reaction plates carry ReactionFlatParams keys. Typed access happens at
+   *  the mode-branching layer, never here. */
+  params: Record<string, number>;
   step: number;
   width: number;
   height: number;

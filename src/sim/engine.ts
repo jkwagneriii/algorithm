@@ -58,17 +58,35 @@ export interface CaptureData {
 export type StatusListener = (s: EngineStatus) => void;
 
 /**
+ * A snapshot of engine state at a moment, as a mode-neutral record. Physarum
+ * fills `params` with FlatParams keys; ReactionDiffusion fills it with its own
+ * (Du, Dv, F, k, dt, exposure, contrast, colorSharpen). The mode label lives
+ * on the SessionState / Plate that wraps this — the engine only reports what
+ * it holds, not which family it belongs to.
+ */
+export interface SnapshotState {
+  seed: string;
+  speciesId: string;
+  paletteId: string;
+  roles: RoleMap;
+  params: Record<string, number>;
+  step: number;
+}
+
+/**
  * Everything the UI is allowed to touch on an engine instance.
  *
  * The UI shouldn't know or care which simulation family is running underneath —
- * whether that's the Jones-style Physarum agents this file currently implements,
- * or a future Gray-Scott reaction-diffusion field. Both would satisfy this
- * surface; nothing above the driver layer has to change when a second one lands.
+ * whether that's the Jones-style Physarum agents in this file, or the
+ * Gray-Scott reaction-diffusion field in reaction-engine.ts. Both satisfy this
+ * surface; the useEngine hook swaps concrete instances on mode change without
+ * anything above it needing to branch.
  *
- * Kept as an interface rather than as a class alias so the driver-composition
- * refactor (a host that owns pipelines + timing and delegates the step encode to
- * a per-mode driver) can implement it without inheriting from the current
- * monolithic class.
+ * The setters are string-keyed on purpose: each engine owns its own species
+ * and parameter catalogues, and the controller pushes ids/names it read from a
+ * SessionState. An unknown id or key is not an error — it's a no-op, so the
+ * moment of switching modes (when a Physarum species id is briefly held by an
+ * RD engine, or vice versa) degrades to "nothing changes" rather than throw.
  */
 export interface EngineHost {
   // ── lifecycle ──
@@ -84,8 +102,12 @@ export interface EngineHost {
   getStatus(): EngineStatus;
 
   // ── steered creative state ──
-  setSpecies(s: Species): void;
-  setParam(k: keyof FlatParams, v: number): void;
+  /** Set the driver's species by id. Unknown ids fall back to the engine's
+   *  default species. */
+  setSpeciesById(id: string): void;
+  /** Set one parameter by name. Unknown keys are ignored. */
+  setParam(key: string, value: number): void;
+  /** Physarum's cursor-blends-toward-species knob. RD engines no-op. */
   setSteerSpecies(id: string | null): void;
   setResponse(f: number, z?: number): void;
   palette: Palette;
@@ -101,14 +123,7 @@ export interface EngineHost {
 
   // ── capture ──
   develop(settings: DevelopSettings): Promise<DevelopedImage>;
-  snapshotState(): {
-    seed: string;
-    speciesId: string;
-    paletteId: string;
-    roles: RoleMap;
-    params: FlatParams;
-    step: number;
-  };
+  snapshotState(): SnapshotState;
 }
 
 export class PhysarumEngine implements EngineHost {
@@ -627,6 +642,11 @@ export class PhysarumEngine implements EngineHost {
     this.refreshSteer();
   }
 
+  /** EngineHost surface — resolves the id and delegates. */
+  setSpeciesById(id: string) {
+    this.setSpecies(speciesById(id));
+  }
+
   /** Choose what the cursor blends toward. `null` disables steering by making B
    *  identical to A, which is what mix() collapsing to A means. */
   setSteerSpecies(id: string | null) {
@@ -638,8 +658,12 @@ export class PhysarumEngine implements EngineHost {
     this.steerTarget = flatten(speciesById(this.steerSpeciesId ?? this.species.id));
   }
 
-  setParam(key: keyof FlatParams, value: number) {
-    this.smooth.setTarget(key, value);
+  /** Widened to `string` for EngineHost — unknown keys are silently ignored,
+   *  which is how the RD/Physarum swap safely lets a full parameter set flow
+   *  through both engines. */
+  setParam(key: string, value: number) {
+    if (!(key in FLAT_BOUNDS)) return;
+    this.smooth.setTarget(key as keyof FlatParams, value);
   }
 
   /** Response frequency for every steered parameter, in Hz. Damping is pinned at

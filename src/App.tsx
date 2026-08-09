@@ -9,8 +9,9 @@ import { Params } from './ui/Params';
 import { Shelf } from './ui/Shelf';
 import { usePresence } from './ui/usePresence';
 import {
-  SPECIES, speciesById,
+  SPECIES, speciesById, type FlatParams,
 } from './sim/species';
+import { REACTION_SPECIES, reactionSpeciesById } from './sim/reaction-species';
 import { newSeed } from './sim/rng';
 import { PALETTES, hex } from './color/palette';
 import { squintScore, type SquintReport } from './quality/squint';
@@ -33,19 +34,32 @@ export default function App() {
   // Resolved once, before the engine exists, so the first seeded reset already
   // uses the restored seed.
   const initial = useRef<SessionState>(
-    loadSession() ?? defaultSession(newSeed(), SPECIES[0].id),
+    loadSession() ?? defaultSession(newSeed(), 'physarum', SPECIES[0].id),
   ).current;
 
+  // The useEngine hook watches modeId and swaps engines when it changes; the
+  // session drives it, so read modeId from session state and pass it through.
+  // Bootstrap uses `initial.modeId` because session state isn't set up yet.
+  const [currentModeId, setCurrentModeId] = useState(initial.modeId);
+
   const {
-    canvasRef, engine, status, ringRef, placeRing,
+    canvasRef, engine, status, engineGeneration, ringRef, placeRing,
     onPointer, onPointerDown, onPointerLeave,
     onPointerUp, onPointerCancel, onLostPointerCapture,
-  } = useEngine(initial.seed);
+  } = useEngine(initial.seed, currentModeId);
 
   const ready = !!status?.ready;
 
-  const controller = useEngineController(initial, engine, ready);
+  const controller = useEngineController(initial, engine, ready, engineGeneration);
   const { session, reach, setReach } = controller;
+
+  // Sync mode id from session to useEngine's driver. Keeping this as a
+  // one-way sync (session → useEngine) means selectMode does not have to know
+  // about the engine hook — it just updates the session and the effect below
+  // triggers the swap.
+  useEffect(() => {
+    if (session.modeId !== currentModeId) setCurrentModeId(session.modeId);
+  }, [session.modeId, currentModeId]);
 
   const { toast, toastLeaving, say } = useToast();
   const report = useSquintSampler(engine, ready);
@@ -55,7 +69,12 @@ export default function App() {
   const [shelfOpen, setShelfOpen] = useState(false);
   const [squintOn, setSquintOn] = useState(false);
 
-  const species = useMemo(() => speciesById(session.speciesId), [session.speciesId]);
+  // Species descriptor for the current mode — used only for its display name.
+  const speciesName = useMemo(() => {
+    return session.modeId === 'reaction'
+      ? reactionSpeciesById(session.speciesId).name
+      : speciesById(session.speciesId).name;
+  }, [session.modeId, session.speciesId]);
   const panel = usePresence(showParams);
 
   // The reach knob affects the on-screen ring geometry as well as the engine
@@ -69,8 +88,8 @@ export default function App() {
 
   const revert = useCallback(() => {
     controller.revert();
-    say(`reverted to ${species.name}`);
-  }, [controller, species.name]);
+    say(`reverted to ${speciesName}`);
+  }, [controller, speciesName]);
 
   const copyLink = useCallback(async (state: SessionState = session) => {
     const url = controller.encodeLinkFor(state);
@@ -138,9 +157,22 @@ export default function App() {
               {SPECIES.map(s => (
                 <button
                   key={s.id}
-                  className={'chip' + (s.id === session.speciesId ? ' on' : '')}
-                  onClick={() => controller.selectSpecies(s.id)}
+                  className={'chip'
+                    + (session.modeId === 'physarum' && s.id === session.speciesId ? ' on' : '')}
+                  onClick={() => controller.selectSpecies(s.id, 'physarum')}
                   title={s.blurb}
+                >
+                  {s.name}
+                </button>
+              ))}
+              <span className="sep" />
+              {REACTION_SPECIES.map(s => (
+                <button
+                  key={s.id}
+                  className={'chip'
+                    + (session.modeId === 'reaction' && s.id === session.speciesId ? ' on' : '')}
+                  onClick={() => controller.selectSpecies(s.id, 'reaction')}
+                  title={`RD · ${s.blurb}`}
                 >
                   {s.name}
                 </button>
@@ -167,31 +199,37 @@ export default function App() {
               </button>
             </div>
 
-            {/* Subordinate row: a modifier on the organism, not a second one. */}
-            <div className="tray-row steer">
-              <span
-                className="tray-label"
-                title="Hold on the canvas to blend the field toward this species around the cursor. Movement behaviour only — tone, decay and colour stay global."
-              >
-                steer →
-              </span>
-              <button
-                className={'chip mini' + (session.steerId === null ? ' on' : '')}
-                onClick={() => controller.setSteerSpecies(null)}
-              >
-                off
-              </button>
-              {SPECIES.filter(s => s.id !== session.speciesId).map(s => (
-                <button
-                  key={s.id}
-                  className={'chip mini' + (s.id === session.steerId ? ' on' : '')}
-                  onClick={() => controller.setSteerSpecies(s.id)}
-                  title={s.blurb}
+            {/* Steer is a physarum-only concept — cursor blends between two
+                species' Jenson curves. RD has no species to blend, so the row
+                is hidden entirely rather than shown greyed out. In RD mode,
+                holding still does something (injects V under the cursor); the
+                mechanism just isn't a species picker. */}
+            {session.modeId === 'physarum' && (
+              <div className="tray-row steer">
+                <span
+                  className="tray-label"
+                  title="Hold on the canvas to blend the field toward this species around the cursor. Movement behaviour only — tone, decay and colour stay global."
                 >
-                  {s.name}
+                  steer →
+                </span>
+                <button
+                  className={'chip mini' + (session.steerId === null ? ' on' : '')}
+                  onClick={() => controller.setSteerSpecies(null)}
+                >
+                  off
                 </button>
-              ))}
-            </div>
+                {SPECIES.filter(s => s.id !== session.speciesId).map(s => (
+                  <button
+                    key={s.id}
+                    className={'chip mini' + (s.id === session.steerId ? ' on' : '')}
+                    onClick={() => controller.setSteerSpecies(s.id)}
+                    title={s.blurb}
+                  >
+                    {s.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Actions live apart from the creative choices, and out of the bottom
@@ -223,10 +261,10 @@ export default function App() {
             </button>
           </div>
 
-          {panel.mounted && (
+          {panel.mounted && session.modeId === 'physarum' && (
             <aside className={'panel' + (panel.leaving ? ' leaving' : '')}>
               <Params
-                values={session.params}
+                values={session.params as FlatParams}
                 onChange={controller.setParam}
                 f={session.f}
                 onF={controller.setResponseF}
@@ -234,7 +272,7 @@ export default function App() {
                 onReach={setReach}
                 seed={session.seed}
                 onSeed={reseed}
-                speciesName={species.name}
+                speciesName={speciesName}
                 onRevert={revert}
               />
             </aside>

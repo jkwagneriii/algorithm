@@ -222,8 +222,12 @@ export function defaultSteerFor(id: string): string {
   return SPECIES[(Math.max(0, i) + 1) % SPECIES.length].id;
 }
 
-/** Flat scalar view of a species, for smoothing and for the parameter panel. */
-export interface FlatParams {
+/** Flat scalar view of a species, for smoothing and for the parameter panel.
+ *
+ *  Declared as a `type` (not `interface`) so it is structurally assignable to
+ *  `Record<string, number>` — the boundary shape SessionState uses to hold
+ *  either Physarum or reaction-diffusion params in the same field. */
+export type FlatParams = {
   sd0: number; sd1: number; sd2: number;
   sa0: number; sa1: number; sa2: number;
   ra0: number; ra1: number; ra2: number;
@@ -231,7 +235,7 @@ export interface FlatParams {
   decay: number; colorDecay: number; deposit: number;
   affinity: number; exposure: number; contrast: number; colorSharpen: number;
   respawn: number;
-}
+};
 
 export function flatten(s: Species): FlatParams {
   return {

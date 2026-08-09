@@ -3,34 +3,41 @@ import {
 } from 'react';
 import type { EngineHost } from '../sim/engine';
 import {
-  flatten, speciesById, defaultSteerFor, FLAT_KEYS, type FlatParams,
+  flatten, speciesById, defaultSteerFor, FLAT_KEYS,
 } from '../sim/species';
+import {
+  flattenReaction, reactionSpeciesById, REACTION_FLAT_KEYS,
+} from '../sim/reaction-species';
 import { paletteById, roleMaps, type RoleMap } from '../color/palette';
 import { newSeed } from '../sim/rng';
 import {
-  encodeSession, saveSession, type SessionState,
+  encodeSession, saveSession,
+  type SessionState, type EngineModeId,
 } from '../session';
 
 /**
  * The single writer for engine state.
  *
- * Every mutation the UI can perform lives here. Nothing else may reach into the
- * engine ref — this is the contract that keeps "restoring a plate" and "the
- * user picked a species" from stepping on each other. Under the old shape the
- * species selection lived in an effect keyed on speciesId, which could not tell
- * the two apart, and restoring a plate would immediately reset its parameters
- * to the species preset.
+ * Every mutation the UI can perform lives here. Nothing else may reach into
+ * the engine ref — this is the contract that keeps "restoring a plate" and
+ * "the user picked a species" from stepping on each other.
  *
  * All actions go through `applyState`, which writes the *full* next state to
  * both React and the engine in a fixed order:
  *
- *   1. setSpecies (writes all twenty smoothing targets from the preset)
+ *   1. setSpeciesById (writes the smoothing targets from the species preset)
  *   2. per-key setParam (overrides them with the state's actual params)
- *   3. setSteerSpecies, palette, roles, setResponse
- *   4. optional reseed
+ *   3. setSteerSpecies (physarum-only; RD engines no-op)
+ *   4. palette, roles, setResponse
+ *   5. optional reseed
  *
- * The species → params order matters. Doing it the other way loses whatever the
- * user has tuned when they switch species and then come back.
+ * The species → params order matters. Doing it the other way loses whatever
+ * the user has tuned when they switch species and come back.
+ *
+ * Mode switching is a bigger deal: the engine itself has to be torn down and
+ * rebuilt (useEngine handles that on the modeId prop). The controller reacts
+ * to `engineGeneration` — which bumps whenever the engine ref points at a new
+ * instance — by re-pushing the current session onto the fresh engine.
  */
 export interface EngineController {
   session: SessionState;
@@ -38,8 +45,10 @@ export interface EngineController {
   setReach: (v: number) => void;
 
   applyState(next: SessionState, opts?: { reseed?: boolean }): void;
-  setParam(k: keyof FlatParams, v: number): void;
-  selectSpecies(id: string): void;
+  setParam(k: string, v: number): void;
+  /** Select a species. If `modeId` differs from the current mode, this also
+   *  switches modes; useEngine will tear down and rebuild the engine. */
+  selectSpecies(id: string, modeId?: EngineModeId): void;
   setSteerSpecies(id: string | null): void;
   setPalette(paletteId: string): void;
   cycleRoles(): void;
@@ -49,10 +58,21 @@ export interface EngineController {
   encodeLinkFor(state?: SessionState): string;
 }
 
+function keysFor(mode: EngineModeId): readonly string[] {
+  return mode === 'reaction' ? REACTION_FLAT_KEYS : FLAT_KEYS;
+}
+
+function presetFor(mode: EngineModeId, speciesId: string): Record<string, number> {
+  return mode === 'reaction'
+    ? flattenReaction(reactionSpeciesById(speciesId))
+    : flatten(speciesById(speciesId));
+}
+
 export function useEngineController(
   initial: SessionState,
   engine: MutableRefObject<EngineHost | null>,
   ready: boolean,
+  engineGeneration: number,
 ): EngineController {
   const [session, setSession] = useState<SessionState>(initial);
   const [reach, setReach] = useState(0.18);
@@ -61,8 +81,11 @@ export function useEngineController(
     setSession(next);
     const e = engine.current;
     if (!e) return;
-    e.setSpecies(speciesById(next.speciesId));
-    for (const k of FLAT_KEYS) e.setParam(k, next.params[k]);
+    e.setSpeciesById(next.speciesId);
+    for (const k of keysFor(next.modeId)) {
+      const v = next.params[k];
+      if (typeof v === 'number') e.setParam(k, v);
+    }
     e.setSteerSpecies(next.steerId);
     e.palette = paletteById(next.paletteId);
     e.roles = roleMaps()[next.roleIdx] as RoleMap;
@@ -70,42 +93,56 @@ export function useEngineController(
     if (opts?.reseed) e.reset(next.seed);
   }, [engine]);
 
-  // First push once the device handshake resolves. The engine absorbs setters
-  // before init, but its params stay at the defaults until we say otherwise.
-  const pushed = useRef(false);
+  // Push whenever a *fresh* engine becomes ready. Keyed on engineGeneration so
+  // a mode swap (which builds a new engine) re-pushes; the old one-shot pushed
+  // flag would have only fired for the first mount.
+  const lastPushedGen = useRef(-1);
   useEffect(() => {
-    if (!ready || pushed.current) return;
-    pushed.current = true;
-    applyState(initial);
-  }, [ready, applyState, initial]);
+    if (!ready) return;
+    if (lastPushedGen.current === engineGeneration) return;
+    lastPushedGen.current = engineGeneration;
+    // Use the latest session, not the initial — a mode swap changes the
+    // session before the new engine reports ready.
+    setSession(s => { applyState(s); return s; });
+  }, [ready, engineGeneration, applyState]);
 
-  // Reach is a steer geometry knob, not a species param — carried alongside the
-  // session but not persisted in the URL hash.
   useEffect(() => {
     const e = engine.current;
     if (e) e.steerRadiusFrac = reach;
   }, [reach, engine]);
 
-  // Persistence — debounced so a scrub gesture doesn't hammer localStorage or
-  // history.replaceState.
   useEffect(() => {
     if (!ready) return;
     const id = setTimeout(() => saveSession(session), 400);
     return () => clearTimeout(id);
   }, [session, ready]);
 
-  const setParam = useCallback((k: keyof FlatParams, v: number) => {
+  const setParam = useCallback((k: string, v: number) => {
     setSession(s => ({ ...s, params: { ...s.params, [k]: v } }));
     engine.current?.setParam(k, v);
   }, [engine]);
 
-  const selectSpecies = useCallback((id: string) => {
+  const selectSpecies = useCallback((id: string, modeIdArg?: EngineModeId) => {
     setSession(s => {
-      // Never leave the steer target equal to the primary — B would equal A and
-      // steering would silently turn itself off.
-      const steerId = s.steerId === id ? defaultSteerFor(id) : s.steerId;
-      const next = { ...s, speciesId: id, steerId, params: flatten(speciesById(id)) };
-      applyState(next);
+      const targetMode = modeIdArg ?? s.modeId;
+      const changingMode = targetMode !== s.modeId;
+
+      // Physarum: keep steer target off the primary (mix() would collapse to A
+      // and steering would silently disable). Reaction: steer is n/a, null.
+      const steerId = targetMode === 'physarum'
+        ? (s.steerId === id ? defaultSteerFor(id) : s.steerId)
+        : null;
+      const next: SessionState = {
+        ...s,
+        modeId: targetMode,
+        speciesId: id,
+        steerId,
+        params: presetFor(targetMode, id),
+      };
+      // Only apply directly when staying in the same mode. On a mode change
+      // the current engine is about to be destroyed by useEngine; the fresh
+      // engine's push happens via the engineGeneration effect above.
+      if (!changingMode) applyState(next);
       return next;
     });
   }, [applyState]);
@@ -141,7 +178,7 @@ export function useEngineController(
 
   const revert = useCallback(() => {
     setSession(s => {
-      const preset = flatten(speciesById(s.speciesId));
+      const preset = presetFor(s.modeId, s.speciesId);
       const next = { ...s, params: preset };
       applyState(next);
       return next;

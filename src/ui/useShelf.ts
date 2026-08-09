@@ -71,6 +71,7 @@ export function useShelf(
       const plate: Plate = {
         id: newId(),
         createdAt: Date.now(),
+        modeId: controller.session.modeId,
         ...state,
         parentId: parentRef.current,
         width: img.width,
@@ -93,10 +94,17 @@ export function useShelf(
     parentRef.current = p.id;
     seedAtLastBranch.current = p.seed;
     const s = controller.session;
+    // Plates written before modeId existed decode as physarum. The engine mode
+    // may need to switch — the controller's applyState pushes a new session
+    // and the useEngine hook will swap engines if modeId changed.
+    const modeId = p.modeId ?? 'physarum';
     controller.applyState({
+      modeId,
       seed: p.seed,
       speciesId: p.speciesId,
-      steerId: s.steerId,
+      // Only Physarum sessions use steerId; carry the live one across when
+      // branching within the same mode, otherwise reset it.
+      steerId: modeId === 'physarum' && s.modeId === 'physarum' ? s.steerId : null,
       paletteId: p.paletteId,
       roleIdx: roleIndexOf(p.roles),
       f: s.f,
@@ -108,10 +116,12 @@ export function useShelf(
 
   const sessionFromPlate = useCallback((p: Plate): SessionState => {
     const s = controller.session;
+    const modeId = p.modeId ?? 'physarum';
     return {
+      modeId,
       seed: p.seed,
       speciesId: p.speciesId,
-      steerId: s.steerId,
+      steerId: modeId === 'physarum' && s.modeId === 'physarum' ? s.steerId : null,
       paletteId: p.paletteId,
       roleIdx: roleIndexOf(p.roles),
       f: s.f,

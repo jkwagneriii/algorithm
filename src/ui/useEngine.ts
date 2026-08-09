@@ -1,25 +1,38 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { PhysarumEngine, type EngineHost, type EngineStatus } from '../sim/engine';
+import { ReactionEngine } from '../sim/reaction-engine';
+import type { EngineModeId } from '../session';
 
 /**
  * Bridges the engine to React without ever letting per-frame values through.
  * The engine emits status roughly four times a second, not every frame — a
  * setState in the render loop is the fastest way to blow the frame budget.
+ *
+ * Two families of engine live behind this hook: PhysarumEngine (agents on a
+ * pheromone trail) and ReactionEngine (Gray-Scott). The `modeId` parameter
+ * decides which; when it changes the current engine is torn down and rebuilt.
+ * `engineGeneration` bumps on every rebuild so callers (the controller) can
+ * re-push their state to the fresh instance instead of trusting a one-shot
+ * push-on-mount effect that would only fire once.
  */
-export function useEngine(initialSeed: string) {
+export function useEngine(initialSeed: string, modeId: EngineModeId) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<EngineHost | null>(null);
   const [status, setStatus] = useState<EngineStatus | null>(null);
-  // Read once. Re-seeding on every render of the parent would restart the field.
+  const [engineGeneration, setEngineGeneration] = useState(0);
+  // The very first construction uses the initialSeed captured on mount. All
+  // subsequent rebuilds (mode swap) inherit whatever seed the last engine
+  // held — the controller re-pushes state right after ready, and the reseed
+  // path is the one legitimate way to change seeds anyway.
   const seedRef = useRef(initialSeed);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const engine: EngineHost = new PhysarumEngine();
-    // Set before init(), which performs the first seeded reset — otherwise a
-    // restored session would seed the default field and immediately discard it.
+    const engine: EngineHost = modeId === 'reaction'
+      ? new ReactionEngine()
+      : new PhysarumEngine();
     engine.seed = seedRef.current;
     engineRef.current = engine;
     let disposed = false;
@@ -37,6 +50,10 @@ export function useEngine(initialSeed: string) {
       if (disposed) return;
       offStatus = engine.onStatus(setStatus);
       if (ok) engine.start();
+      // Signal to the controller that a fresh engine is ready. Bumping after
+      // ready means the controller's push effect sees both the new
+      // generation and status.ready in the same tick.
+      setEngineGeneration(g => g + 1);
     })();
 
     const ro = new ResizeObserver(() => { sizeCanvas(); placeRingRef.current(); });
@@ -53,9 +70,14 @@ export function useEngine(initialSeed: string) {
       document.removeEventListener('visibilitychange', onVisibility);
       ro.disconnect();
       offStatus?.();
+      // Carry the current seed forward so the next engine picks up where this
+      // one left off, then destroy.
+      seedRef.current = engine.seed;
       engine.destroy();
+      engineRef.current = null;
+      setStatus(null);
     };
-  }, []);
+  }, [modeId]);
 
   /**
    * The steering ring is driven imperatively through this ref rather than
@@ -72,8 +94,6 @@ export function useEngine(initialSeed: string) {
     const canvas = canvasRef.current;
     if (!ring || !engine || !canvas) return;
     ringAt.current = { x, y };
-    // Re-derived rather than cached: the reach control and the window aspect
-    // both change it, and neither goes through a pointer event.
     const d = engine.steerRadiusCanvasFrac * 2 * canvas.clientHeight;
     ring.style.width = ring.style.height = `${d}px`;
     ring.style.transform = `translate(${x - d / 2}px, ${y - d / 2}px)`;
@@ -81,8 +101,6 @@ export function useEngine(initialSeed: string) {
   const placeRingRef = useRef(placeRing);
   placeRingRef.current = placeRing;
 
-  /** Canvas-space pointer -> map coordinates. The aspect-fit correction lives on
-   *  the Engine, beside the shader logic it has to agree with. */
   const onPointer = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
     const engine = engineRef.current;
     const canvas = canvasRef.current;
@@ -96,16 +114,12 @@ export function useEngine(initialSeed: string) {
   }, [placeRing]);
 
   const onPointerDown = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    // Capture, so a release outside the canvas still reaches us. Without it,
-    // steering latches on permanently the first time the user drags off-window.
     e.currentTarget.setPointerCapture(e.pointerId);
     engineRef.current?.setSteering(true);
     ringRef.current?.classList.add('active');
     onPointer(e);
   }, [onPointer]);
 
-  /** pointerup misses browser-initiated capture loss (alt-tab, context menu, a
-   *  touch interrupted by a system gesture); lostpointercapture is the net. */
   const endSteer = useCallback(() => {
     engineRef.current?.setSteering(false);
     ringRef.current?.classList.remove('active');
@@ -113,8 +127,6 @@ export function useEngine(initialSeed: string) {
 
   const onPointerLeave = useCallback(() => {
     const engine = engineRef.current;
-    // While steering the pointer is captured, and leaving the canvas is part of
-    // the gesture — only park the cursor when the user is not holding.
     if (!engine || engine.steering > 0.01) return;
     engine.cursor.x = -1e6;
     engine.cursor.y = -1e6;
@@ -122,7 +134,7 @@ export function useEngine(initialSeed: string) {
   }, []);
 
   return {
-    canvasRef, engine: engineRef, status, ringRef, placeRing,
+    canvasRef, engine: engineRef, status, engineGeneration, ringRef, placeRing,
     onPointer, onPointerDown, onPointerLeave,
     onPointerUp: endSteer, onPointerCancel: endSteer, onLostPointerCapture: endSteer,
   };
