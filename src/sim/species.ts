@@ -140,6 +140,88 @@ export const LIMITS = {
 
 export type SpeciesKey = keyof typeof LIMITS;
 
+export interface Limit { min: number; max: number; step: number }
+
+/**
+ * Bounds for the raw Jenson grid, derived from LIMITS rather than invented.
+ *
+ * Over x in [0.001, 1] the curve `p1 + p2*x^p3` is bounded by p1 and p1 + p2, so
+ * the same window that bounds the effective value bounds p1 directly and bounds
+ * p2 as a signed offset from it. The exponent needs its own bound and is the one
+ * that matters most: the shader evaluates pow(clamp(x, 0.001, 1), p3), so a
+ * negative p3 of any size produces astronomically large values — at p3 = -20,
+ * 0.001^-20 is 1e60, which drives move distance to infinity, agent positions to
+ * NaN through wrapf, and NaN into the trail buffer. The field never recovers.
+ */
+export const CURVE_BASE = {
+  sd: LIMITS.sensorDist,
+  sa: LIMITS.sensorAngle,
+  ra: LIMITS.rotAngle,
+  md: LIMITS.moveDist,
+} as const;
+
+export type CurveKey = keyof typeof CURVE_BASE;
+
+/** Exponents stay positive. Below ~0.25 the curve is effectively a step. */
+export const EXP_LIMIT: Limit = { min: 0.25, max: 4, step: 0.05 };
+
+/** p2 is the amplitude at x = 1, so p1 + p2 must land inside the same window. */
+export const p2Range = (lim: Limit, p1: number): Limit =>
+  ({ min: lim.min - p1, max: lim.max - p1, step: lim.step });
+
+/** Angle families are stored in radians and scrubbed in degrees. */
+export const CURVE_IS_ANGLE: Record<CurveKey, boolean> =
+  { sd: false, sa: true, ra: true, md: false };
+
+/**
+ * Hard envelope for every flat parameter, in the units the shader receives.
+ *
+ * The panel already bounds what a user can *ask for*, but asking is not the only
+ * way a value moves. Parameters are sprung toward their targets, and a spring
+ * carries momentum: reverse a scrub hard enough and the value sails past the
+ * target before it comes back. Past the target is past the limit, and for the p3
+ * exponents past the limit is the NaN described above — from which the field
+ * never returns. So the smoother clamps to this on every step.
+ *
+ * p2 slots are signed offsets from p1, so their envelope is the full width of
+ * the family window in either direction; the panel narrows that to a window that
+ * slides with p1, but this only has to stop the flight, not reproduce the rule.
+ */
+const span = (l: Limit) => l.max - l.min;
+const offsetOf = (l: Limit, scale = 1) =>
+  ({ min: -span(l) * scale, max: span(l) * scale });
+const scaled = (l: Limit, scale = 1) => ({ min: l.min * scale, max: l.max * scale });
+
+export const FLAT_BOUNDS: Record<keyof FlatParams, { min: number; max: number }> = {
+  sd0: scaled(LIMITS.sensorDist),        sd1: offsetOf(LIMITS.sensorDist),        sd2: EXP_LIMIT,
+  sa0: scaled(LIMITS.sensorAngle, DEG),  sa1: offsetOf(LIMITS.sensorAngle, DEG),  sa2: EXP_LIMIT,
+  ra0: scaled(LIMITS.rotAngle, DEG),     ra1: offsetOf(LIMITS.rotAngle, DEG),     ra2: EXP_LIMIT,
+  md0: scaled(LIMITS.moveDist),          md1: offsetOf(LIMITS.moveDist),          md2: EXP_LIMIT,
+  decay: LIMITS.decay,
+  colorDecay: LIMITS.colorDecay,
+  deposit: LIMITS.deposit,
+  affinity: LIMITS.affinity,
+  exposure: LIMITS.exposure,
+  contrast: LIMITS.contrast,
+  colorSharpen: LIMITS.colorSharpen,
+  respawn: LIMITS.respawn,
+};
+
+export const CURVE_LABEL: Record<CurveKey, string> = {
+  sd: 'sensor dist', sa: 'sensor angle', ra: 'rotation', md: 'move dist',
+};
+
+/**
+ * Default steer target: the next species, wrapping. Pairs Branching with
+ * Honeycomb (a structural morph) and Spotted with Fingerprint (a density one),
+ * so holding the pointer does something legible before the user has configured
+ * anything.
+ */
+export function defaultSteerFor(id: string): string {
+  const i = SPECIES.findIndex(s => s.id === id);
+  return SPECIES[(Math.max(0, i) + 1) % SPECIES.length].id;
+}
+
 /** Flat scalar view of a species, for smoothing and for the parameter panel. */
 export interface FlatParams {
   sd0: number; sd1: number; sd2: number;

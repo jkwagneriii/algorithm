@@ -116,6 +116,13 @@ export function roleMaps(): RoleMap[] {
   ];
 }
 
+/** Index of a role map within roleMaps(), so a restored assignment can drive the
+ *  same state the chip cycles through. Falls back to identity. */
+export function roleIndexOf(r: RoleMap): number {
+  const i = roleMaps().findIndex(m => m[0] === r[0] && m[1] === r[1] && m[2] === r[2]);
+  return i < 0 ? 0 : i;
+}
+
 // ──────────────────────────────────────────────────── validation ──
 /**
  * Minimum perceptual separation between palette entries.

@@ -1,6 +1,8 @@
 /**
  * Deterministic PRNG. `Math.random()` is not seedable and is hardware-dependent,
- * so it appears nowhere in this codebase — see the lint rule in eslint.config.js.
+ * so it appears nowhere in this codebase. The one place fresh entropy is wanted —
+ * minting a new seed — uses crypto.getRandomValues instead, which keeps every
+ * consumer of a seed reproducible from the seed string alone.
  *
  * cyrb128 hashes a seed string into four 32-bit words; sfc32 (Simple Fast Counter,
  * 128-bit state) consumes them. Chosen over Mulberry32 for statistical rigour —
@@ -83,6 +85,30 @@ export function pareto(r: Rng, alpha = 1.6): number {
  * density and creates focal points instead of a flat field.
  */
 export const shaped = (r: Rng, power = 1.5) => Math.pow(r(), power);
+
+/**
+ * Mint a fresh seed.
+ *
+ * Word pairs rather than hex, because the point of a seed here is that it can be
+ * said out loud, written on a print, and typed back in. The vocabulary is drawn
+ * from the same register as the palettes — materials and marks, not fantasy.
+ */
+const SEED_A = [
+  'iron', 'chalk', 'amber', 'slate', 'copper', 'ash', 'linen', 'ochre',
+  'cobalt', 'bone', 'moss', 'salt', 'ember', 'clay', 'indigo', 'quartz',
+];
+const SEED_B = [
+  'bloom', 'ridge', 'lattice', 'drift', 'vein', 'thicket', 'basin', 'span',
+  'furrow', 'spire', 'delta', 'fold', 'weave', 'hollow', 'braid', 'shoal',
+];
+
+export function newSeed(): string {
+  const r = new Uint32Array(3);
+  crypto.getRandomValues(r);
+  const a = SEED_A[r[0] % SEED_A.length];
+  const b = SEED_B[r[1] % SEED_B.length];
+  return `${a}-${b}-${r[2] % 100}`;
+}
 
 /** Weighted pick. Weights need not be normalised. */
 export function weighted<T>(r: Rng, items: readonly T[], weights: readonly number[]): T {

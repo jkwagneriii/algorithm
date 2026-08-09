@@ -32,18 +32,40 @@ html, body, #root {
   bottom: var(--space-3);
   transform: translateX(-50%);
   display: flex;
-  align-items: center;
-  gap: var(--space-2);
+  flex-direction: column;
+  gap: 4px;
   padding: var(--space-2) calc(var(--space-2) * 1.5);
   background: rgba(14, 14, 17, 0.72);
   backdrop-filter: blur(14px);
   border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 999px;
+  border-radius: 18px;
   max-width: calc(100vw - var(--space-4));
+}
+
+/* Each row scrolls independently, so the palette library can grow without
+   pushing the steer row out of reach. */
+.tray-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   overflow-x: auto;
   scrollbar-width: none;
 }
-.tray::-webkit-scrollbar { display: none; }
+.tray-row::-webkit-scrollbar { display: none; }
+
+/* The steer row is a modifier on the organism, not a second organism — it reads
+   quieter than the row above it and sits under a rule. */
+.tray-row.steer {
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.tray-label {
+  flex: none;
+  font: 10px/1 var(--font-mono);
+  color: rgba(255, 255, 255, 0.38);
+  padding-right: 2px;
+  cursor: help;
+}
 
 .sep {
   width: 1px;
@@ -65,9 +87,14 @@ html, body, #root {
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 120ms, background 120ms, border-color 120ms;
+  transition:
+    color var(--dur-snap) var(--ease-snap),
+    background var(--dur-snap) var(--ease-snap),
+    border-color var(--dur-snap) var(--ease-snap),
+    transform var(--dur-settle) var(--ease-settle);
 }
 .chip:hover { color: #fff; background: rgba(255, 255, 255, 0.07); }
+.chip.mini { font-size: 10px; padding: 4px 8px; color: rgba(255, 255, 255, 0.48); }
 .chip.on {
   color: #fff;
   background: rgba(255, 255, 255, 0.13);
@@ -84,7 +111,9 @@ html, body, #root {
   border: 2px solid transparent;
   cursor: pointer;
   overflow: hidden;
-  transition: transform 120ms, border-color 120ms;
+  transition:
+    transform var(--dur-crisp) var(--ease-crisp),
+    border-color var(--dur-snap) var(--ease-snap);
 }
 .swatch i {
   position: absolute;
@@ -108,16 +137,46 @@ html, body, #root {
   pointer-events: none;
   user-select: none;
 }
-.stat { top: var(--space-3); right: var(--space-3); }
+.stat {
+  top: var(--space-3);
+  right: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* The editable seed. Typing one back in is how a shared plate is reproduced by
+   hand. It lives in the panel's system section and is styled to match the scrub
+   values it sits among. */
+.seed {
+  appearance: none;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
+  font: inherit;
+  text-align: right;
+  cursor: text;
+  transition: background var(--dur-snap) var(--ease-snap);
+}
+.seed:hover { background: rgba(255, 255, 255, 0.14); }
+.seed:focus { background: rgba(255, 255, 255, 0.20); outline: none; }
+.seed-field { gap: var(--space-2); }
 .hint {
-  /* Bottom-left, clear of the parameter panel (top-left) and above the tray,
-     which centres on the same baseline. */
-  bottom: 62px;
+  /* Bottom-left, clear of the parameter panel (top-left) and above the tray.
+     The tray is two rows tall, so this clears both of them. */
+  bottom: 96px;
   left: var(--space-3);
   max-width: 40vw;
-  transition: opacity 500ms;
+  transition: opacity var(--dur-drift) var(--ease-drift);
 }
-.hint.fade { opacity: 0; }
+
+/* The seed is the artwork's name, so it stays on screen; editing it is a
+   determinism control and lives behind the + system door. */
+.seed-readout { font-variant-numeric: tabular-nums; }
 
 /* ── unsupported ──────────────────────────────────────────── */
 .blocker {
@@ -138,8 +197,21 @@ html, body, #root {
 .blocker p { font: 13px/1.65 var(--font-body); margin: 0 0 var(--space-2); }
 .dim { color: rgba(255, 255, 255, 0.42); }
 
+/* Every duration in the tool resolves through one of these variables, so
+   collapsing them here covers every animated property at once — including any
+   added later. The previous version of this block listed three selectors and
+   silently missed the steering ring and the shelf plates. */
 @media (prefers-reduced-motion: reduce) {
-  .chip, .swatch, .hint { transition: none; }
+  :root {
+    --dur-snap: 1ms;     --settle-snap: 1ms;
+    --dur-crisp: 1ms;    --settle-crisp: 1ms;
+    --dur-settle: 1ms;   --settle-settle: 1ms;
+    --dur-weighted: 1ms; --settle-weighted: 1ms;
+    --dur-drift: 1ms;    --settle-drift: 1ms;
+  }
+  /* Motion that exists only to be motion goes away entirely, rather than
+     happening very fast. */
+  .swatch:hover, .plate:hover { transform: none; }
 }
 
 :focus-visible {
@@ -161,10 +233,30 @@ html, body, #root {
   border: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 12px;
   color: rgba(255, 255, 255, 0.86);
+
+  /* Enters and leaves on SETTLE. The overshoot is the point: a panel that
+     arrives and stops dead reads as a texture swap, one that arrives and rocks
+     into place reads as an object that moved. */
+  transform-origin: top left;
+  animation: panel-in var(--dur-settle) var(--ease-settle) both;
+}
+.panel.leaving { animation: panel-out var(--settle-settle) var(--ease-snap) both; }
+
+@keyframes panel-in {
+  from { opacity: 0; transform: translateX(-8px) scale(0.985); }
+  to   { opacity: 1; transform: none; }
+}
+/* Leaving is not the entry played backwards. An overshoot on the way out reads
+   as the panel being reluctant; it should just go. */
+@keyframes panel-out {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateX(-6px) scale(0.99); }
 }
 .group { display: grid; gap: 2px; margin-bottom: var(--space-3); }
 .group:last-child { margin-bottom: 0; }
 .raw .grid { display: grid; gap: 2px; }
+.curve { display: grid; gap: 2px; }
+.door.revert { margin-top: var(--space-3); color: rgba(255, 255, 255, 0.55); }
 .head {
   font: 600 10px/1 var(--font-mono);
   text-transform: uppercase;
@@ -216,24 +308,31 @@ html, body, #root {
 .scrub-value:hover { background: rgba(255, 255, 255, 0.14); }
 .scrub.dragging .scrub-value { background: rgba(255, 255, 255, 0.22); }
 
-/* ── squint ───────────────────────────────────────────────── */
-.squint-toggle {
+/* ── steering ring ────────────────────────────────────────── */
+/* The reach control is a percentage with no referent until you can see what it
+   covers. Driven imperatively from useEngine — never re-rendered. */
+.steer-ring {
   position: fixed;
-  right: var(--space-3);
-  bottom: var(--space-3);
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 8px 12px;
-  background: rgba(14, 14, 17, 0.72);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 999px;
-  color: rgba(255, 255, 255, 0.62);
-  font: 11px/1 var(--font-mono);
-  cursor: pointer;
+  top: 0;
+  left: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: inset 0 0 24px rgba(255, 255, 255, 0.10);
+  mix-blend-mode: difference;
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    opacity var(--dur-settle) var(--ease-settle),
+    border-color var(--dur-snap) var(--ease-snap);
+  z-index: 5;
 }
-.squint-toggle.on { color: #fff; background: rgba(255, 255, 255, 0.16); }
+.steer-ring.visible { opacity: 0.35; }
+.steer-ring.active {
+  opacity: 0.9;
+  border-color: rgba(255, 255, 255, 0.85);
+}
+
+/* ── squint ───────────────────────────────────────────────── */
 .meter {
   width: 34px;
   height: 3px;
@@ -253,6 +352,11 @@ html, body, #root {
   border: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 12px;
   color: rgba(255, 255, 255, 0.8);
+  animation: squint-in var(--dur-settle) var(--ease-settle) both;
+}
+@keyframes squint-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to   { opacity: 1; transform: none; }
 }
 .squint-view img {
   width: 100%;
@@ -277,9 +381,27 @@ html, body, #root {
   z-index: 30;
   padding: var(--space-4);
   overflow-y: auto;
-  background: rgba(9, 9, 11, 0.96);
-  backdrop-filter: blur(20px);
+  /* No backdrop-filter here. At 96% opacity the blur was doing essentially
+     nothing visible, while costing a full-screen filter pass every frame — and
+     fading a backdrop-filtered layer in and out re-composites the blur on each
+     of those frames, which is precisely where a full-viewport transition can
+     least afford it. */
+  background: rgba(9, 9, 11, 0.97);
   color: rgba(255, 255, 255, 0.86);
+  animation: shelf-in var(--settle-settle) var(--ease-snap) both;
+}
+.shelf.leaving { animation: shelf-out var(--settle-settle) var(--ease-snap) both; }
+
+/* The ground fades; the contents arrive on it with weight. Splitting the two
+   is what keeps a full-viewport panel from reading as a light switch. */
+.shelf > * { animation: shelf-content-in var(--dur-settle) var(--ease-settle) both; }
+.shelf.leaving > * { animation: none; }
+
+@keyframes shelf-in       { from { opacity: 0; } to { opacity: 1; } }
+@keyframes shelf-out      { from { opacity: 1; } to { opacity: 0; } }
+@keyframes shelf-content-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to   { opacity: 1; transform: none; }
 }
 .shelf header {
   display: flex;
@@ -294,13 +416,32 @@ html, body, #root {
   gap: var(--space-3);
 }
 .plate {
+  position: relative;
   margin: 0;
   cursor: pointer;
   border-radius: 8px;
   overflow: hidden;
   border: 2px solid transparent;
   background: rgba(255, 255, 255, 0.04);
-  transition: border-color 120ms, transform 120ms;
+  transition:
+    border-color var(--dur-snap) var(--ease-snap),
+    transform var(--dur-crisp) var(--ease-crisp);
+  animation: plate-in var(--dur-settle) var(--ease-settle) both;
+}
+
+/* Thumbnail entry. SETTLE, per the token table. */
+@keyframes plate-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to   { opacity: 1; transform: none; }
+}
+.plate .star {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  font-size: 13px;
+  line-height: 1;
+  color: #fff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
 }
 .plate:hover { transform: translateY(-2px); }
 .plate.on { border-color: rgba(255, 255, 255, 0.9); }
@@ -324,9 +465,23 @@ kbd {
   position: sticky;
   bottom: 0;
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
   justify-content: center;
   padding: var(--space-3) 0 0;
+}
+.lineage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 10px/1 var(--font-mono);
+  color: rgba(255, 255, 255, 0.42);
+}
+.lineage img {
+  width: 34px;
+  border-radius: 3px;
+  display: block;
 }
 .chip.solid { background: #fff; color: #111; }
 .chip.solid:hover { background: #fff; opacity: 0.9; }
@@ -337,8 +492,11 @@ kbd {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 76px;
+  bottom: 110px;
+  /* The centring translate is part of the animated transform, so it has to be
+     restated in every keyframe rather than living here. */
   transform: translateX(-50%);
+  animation: toast-in var(--dur-settle) var(--ease-settle) both;
   padding: 8px 14px;
   background: rgba(14, 14, 17, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -347,6 +505,16 @@ kbd {
   font: 11px/1 var(--font-mono);
   z-index: 40;
   pointer-events: none;
+}
+.toast.leaving { animation: toast-out var(--dur-settle) var(--ease-settle) both; }
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(10px); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+@keyframes toast-out {
+  from { opacity: 1; transform: translateX(-50%) translateY(0); }
+  to   { opacity: 0; transform: translateX(-50%) translateY(6px); }
 }
 
 /* Actions sit top-right, clear of the tray: the tray grows with the palette

@@ -75,6 +75,13 @@ export async function allPlates(): Promise<Plate[]> {
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
 
+/** Star toggle. IndexedDB records are schemaless, so `starred` needs no
+ *  migration — plates written before it existed simply read back undefined. */
+export async function toggleStar(id: string): Promise<void> {
+  const p = await getPlate(id);
+  if (p) await putPlate({ ...p, starred: !p.starred });
+}
+
 export const newId = () =>
   `${Date.now().toString(36)}-${Math.floor(performance.now() * 1000).toString(36).slice(-4)}`;
 

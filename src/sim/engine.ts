@@ -8,13 +8,18 @@
  */
 
 import { COMPUTE_WGSL, RENDER_WGSL } from './shaders';
-import { Clock, FrameTimer, SIM_HZ } from './clock';
-import { SmoothedBank } from './smoothing';
+import { Clock, FrameTimer, SIM_DT } from './clock';
+import {
+  Smoothed, SmoothedBank, simResponse, DEFAULT_F, SIM_Z,
+} from './smoothing';
 import {
   RES_TIERS, AGENT_MAX, calibrate, QualityGovernor,
   type ResTier, type CalibrationResult,
 } from './quality';
-import { SPECIES, flatten, type Species, type FlatParams, FLAT_KEYS } from './species';
+import {
+  SPECIES, flatten, speciesById, defaultSteerFor, FLAT_BOUNDS,
+  type Species, type FlatParams, FLAT_KEYS,
+} from './species';
 import { rngFromSeed, weighted, shaped, gaussian } from './rng';
 import { PALETTES, ROLES, ROLE_WEIGHTS, type Palette, type RoleMap, IDENTITY_ROLES, colorForRole } from '../color/palette';
 import { oklchToOklab } from '../color/oklch';
@@ -52,7 +57,61 @@ export interface CaptureData {
 
 export type StatusListener = (s: EngineStatus) => void;
 
-export class Engine {
+/**
+ * Everything the UI is allowed to touch on an engine instance.
+ *
+ * The UI shouldn't know or care which simulation family is running underneath —
+ * whether that's the Jones-style Physarum agents this file currently implements,
+ * or a future Gray-Scott reaction-diffusion field. Both would satisfy this
+ * surface; nothing above the driver layer has to change when a second one lands.
+ *
+ * Kept as an interface rather than as a class alias so the driver-composition
+ * refactor (a host that owns pipelines + timing and delegates the step encode to
+ * a per-mode driver) can implement it without inheriting from the current
+ * monolithic class.
+ */
+export interface EngineHost {
+  // ── lifecycle ──
+  seed: string;
+  init(canvas: HTMLCanvasElement): Promise<boolean>;
+  start(): void;
+  stop(): void;
+  destroy(): void;
+  reset(seed?: string): void;
+
+  // ── status ──
+  onStatus(fn: StatusListener): () => void;
+  getStatus(): EngineStatus;
+
+  // ── steered creative state ──
+  setSpecies(s: Species): void;
+  setParam(k: keyof FlatParams, v: number): void;
+  setSteerSpecies(id: string | null): void;
+  setResponse(f: number, z?: number): void;
+  palette: Palette;
+  roles: RoleMap;
+
+  // ── cursor / steering ──
+  cursor: { x: number; y: number };
+  steerRadiusFrac: number;
+  readonly steerRadiusCanvasFrac: number;
+  readonly steering: number;
+  setSteering(on: boolean): void;
+  setCursorFromCanvasUV(u: number, v: number): void;
+
+  // ── capture ──
+  develop(settings: DevelopSettings): Promise<DevelopedImage>;
+  snapshotState(): {
+    seed: string;
+    speciesId: string;
+    paletteId: string;
+    roles: RoleMap;
+    params: FlatParams;
+    step: number;
+  };
+}
+
+export class PhysarumEngine implements EngineHost {
   private device!: GPUDevice;
   private ctx!: GPUCanvasContext;
   private canvas!: HTMLCanvasElement;
@@ -80,7 +139,9 @@ export class Engine {
   // Constructed eagerly, not in init(): the UI can set a species before the async
   // device handshake resolves, and a half-built engine should absorb that rather
   // than throw.
-  private smooth = new SmoothedBank<keyof FlatParams>(flatten(SPECIES[0]), 0.10, SIM_HZ);
+  private smooth = new SmoothedBank<keyof FlatParams>(
+    flatten(SPECIES[0]), simResponse(DEFAULT_F), FLAT_BOUNDS,
+  );
 
   private developer?: DevelopRenderer;
   private ping = 0;
@@ -101,10 +162,35 @@ export class Engine {
   roles: RoleMap = IDENTITY_ROLES;
   tier: ResTier = RES_TIERS[0];
 
-  /** Cursor influence, in map coordinates. */
-  cursor = { x: -1e6, y: -1e6, radius: 220, strength: 0 };
-  /** Second parameter set the cursor blends toward. */
-  steerTarget: FlatParams = flatten(SPECIES[0]);
+  /** Cursor position, in map coordinates. */
+  cursor = { x: -1e6, y: -1e6 };
+
+  /**
+   * Reach of the cursor, as a fraction of map height rather than a pixel count.
+   * The tier varies from 1080 to 405 rows, so a fixed radius would cover a third
+   * of the field on a weak machine and a tenth on a strong one.
+   */
+  steerRadiusFrac = 0.18;
+
+  /**
+   * Steering strength, smoothed. A hard 0 -> 1 on pointer-down pops the morph in;
+   * easing it makes pressing feel like leaning on the field. It also means a
+   * missed pointerup degrades to a slow fade rather than a stuck cursor.
+   */
+  private strength = new Smoothed(0, simResponse(1.4), { min: 0, max: 1 });
+
+  /**
+   * Species the cursor blends toward, by id. `null` means "no target", which
+   * writes A into B and restores the un-steered behaviour.
+   *
+   * Only the twelve Jenson curve floats live in B — decay, deposit, colour and
+   * tone are global and do not morph under the cursor.
+   */
+  steerSpeciesId: string | null = defaultSteerFor(SPECIES[0].id);
+  private steerTarget: FlatParams = flatten(speciesById(defaultSteerFor(SPECIES[0].id)));
+
+  /** How many agents hold valid seeded state. The governor may never exceed it. */
+  private seeded = 0;
 
   calibration?: CalibrationResult;
 
@@ -170,6 +256,9 @@ export class Engine {
     this.tier = this.calibration.tier;
     this.governor = new QualityGovernor(this.calibration.agents);
 
+    // Preset values are snapped once, here, rather than in reset() — reseeding
+    // must give a new field without discarding whatever the user has tuned.
+    this.smooth.snapAll(flatten(this.species));
     this.reset(this.seed);
     this.emit();
     return true;
@@ -310,8 +399,11 @@ export class Engine {
     put(4,  cur.sa0, cur.sa1, cur.sa2);
     put(8,  cur.ra0, cur.ra1, cur.ra2);
     put(12, cur.md0, cur.md1, cur.md2);
-    // Species B — what the cursor blends toward
-    const t = this.steerTarget;
+    // Species B — what the cursor blends toward. With no steer target selected,
+    // B is written as a copy of A, which is what makes mix(A, B, t) collapse to A
+    // for every t and genuinely disables steering rather than morphing back
+    // toward the untuned preset.
+    const t = this.steerSpeciesId === null ? cur : this.steerTarget;
     put(16, t.sd0, t.sd1, t.sd2);
     put(20, t.sa0, t.sa1, t.sa2);
     put(24, t.ra0, t.ra1, t.ra2);
@@ -330,8 +422,8 @@ export class Engine {
 
     this.pF[44] = this.cursor.x;
     this.pF[45] = this.cursor.y;
-    this.pF[46] = this.cursor.radius;
-    this.pF[47] = this.cursor.strength;
+    this.pF[46] = this.steerRadiusFrac * dims.h;
+    this.pF[47] = this.strength.current;
 
     this.pF[48] = cur.exposure;
     this.pF[49] = cur.contrast;
@@ -356,6 +448,59 @@ export class Engine {
     if (!this.canvas || !this.canvas.height) return this.tier.width / this.tier.height;
     return this.canvas.width / this.canvas.height;
   }
+
+  // ────────────────────────────────────────────────────────── cursor ──
+  /**
+   * Canvas UV (0..1, origin top-left) -> map coordinates.
+   *
+   * The render shader aspect-fits the 16:9 field into whatever shape the window
+   * is, so a linear mapping from the canvas rect lands the cursor somewhere the
+   * user is not pointing, by an amount that grows toward the edges. This applies
+   * the same transform the fragment shader applies, and lives here so the two
+   * cannot drift apart.
+   *
+   * Values outside 0..1 are kept rather than clamped: a pointer in the letterbox
+   * margin genuinely has no influence, and the Gaussian falloff gives that free.
+   */
+  setCursorFromCanvasUV(u: number, v: number) {
+    const { width: W, height: H } = this.tier;
+    const canvasA = this.canvasAspect;
+    const mapA = W / H;
+    let fu = u, fv = v;
+    if (canvasA > mapA) fu = (u - 0.5) * (canvasA / mapA) + 0.5;
+    else                fv = (v - 0.5) * (mapA / canvasA) + 0.5;
+    this.cursor.x = fu * W;
+    this.cursor.y = fv * H;
+  }
+
+  /** Inverse of the above, for positioning DOM overlays over the field. */
+  canvasUVFromMap(mx: number, my: number): [number, number] {
+    const { width: W, height: H } = this.tier;
+    const canvasA = this.canvasAspect;
+    const mapA = W / H;
+    let u = mx / W, v = my / H;
+    if (canvasA > mapA) u = (u - 0.5) * (mapA / canvasA) + 0.5;
+    else                v = (v - 0.5) * (canvasA / mapA) + 0.5;
+    return [u, v];
+  }
+
+  /**
+   * Radius of the steering falloff as a fraction of canvas HEIGHT, for the ring
+   * overlay. The field is aspect-fit, so a circle in map space stays a circle on
+   * screen; only the scale changes with which axis is the fitted one.
+   */
+  get steerRadiusCanvasFrac(): number {
+    const canvasA = this.canvasAspect;
+    const mapA = this.tier.width / this.tier.height;
+    // canvas wider than the map: the map fills canvas height, so the fraction of
+    // map height is already the fraction of canvas height.
+    return canvasA > mapA
+      ? this.steerRadiusFrac
+      : this.steerRadiusFrac * (canvasA / mapA);
+  }
+
+  setSteering(on: boolean) { this.strength.target = on ? 1 : 0; }
+  get steering() { return this.strength.current; }
 
   private dispatchStride(agents: number) {
     const wg = Math.ceil(agents / 64);
@@ -421,7 +566,15 @@ export class Engine {
     const rng = rngFromSeed(seed);
 
     const { width: W, height: H } = this.tier;
-    const n = this.governor.agents;
+    // Seed the CEILING, not the current count. The governor may ramp back up to
+    // the ceiling at any time and every agent it enables must already hold valid
+    // state — anything unseeded reads zeroed memory and lands at the map origin.
+    const n = Math.max(
+      this.governor.agents,
+      this.calibration?.agents ?? this.governor.ceiling,
+    );
+    this.governor.setCeiling(n);
+    this.seeded = n;
 
     // Zero the fields
     const zeroT = new Float32Array(Math.min(W * H, 1 << 20));
@@ -463,8 +616,7 @@ export class Engine {
 
     this.clock.reset();
     this.timer.clear();
-    this.smooth.snapAll(flatten(this.species));
-    this.steerTarget = flatten(this.species);
+    this.refreshSteer();
     this.ping = 0;
   }
 
@@ -472,14 +624,29 @@ export class Engine {
     this.species = s;
     const f = flatten(s);
     for (const k of FLAT_KEYS) this.smooth.setTarget(k, f[k]);
-    this.steerTarget = f;
+    this.refreshSteer();
+  }
+
+  /** Choose what the cursor blends toward. `null` disables steering by making B
+   *  identical to A, which is what mix() collapsing to A means. */
+  setSteerSpecies(id: string | null) {
+    this.steerSpeciesId = id;
+    this.refreshSteer();
+  }
+
+  private refreshSteer() {
+    this.steerTarget = flatten(speciesById(this.steerSpeciesId ?? this.species.id));
   }
 
   setParam(key: keyof FlatParams, value: number) {
     this.smooth.setTarget(key, value);
   }
 
-  setTau(tau: number) { this.smooth.setTauAll(tau); }
+  /** Response frequency for every steered parameter, in Hz. Damping is pinned at
+   *  or above critical — see the note in smoothing.ts. */
+  setResponse(f: number, z: number = SIM_Z) {
+    this.smooth.setResponseAll(simResponse(f, z));
+  }
 
   start() {
     if (this.running || !this.status.ready) return;
@@ -516,7 +683,8 @@ export class Engine {
     const dims = { w: this.tier.width, h: this.tier.height };
 
     for (let s = 0; s < steps; s++) {
-      this.smooth.step();
+      this.smooth.step(SIM_DT);
+      this.strength.step(SIM_DT);
       this.writeParams(this.governor.agents, dims);
       const enc = this.device.createCommandEncoder();
       this.encodeStep(enc, this.governor.agents, dims);
@@ -540,10 +708,10 @@ export class Engine {
     rp.end();
     this.device.queue.submit([enc.finish()]);
 
-    if (this.governor.update(this.timer.median, this.timer.count)) {
-      // Agent count changed. Newly-enabled agents already hold valid state from
-      // the initial seeding, so there is nothing to re-upload.
-    }
+    // Agent count may change here. Nothing to re-upload: the governor's ceiling
+    // is pinned to `seeded` by reset(), so every agent it can enable already
+    // holds valid state.
+    this.governor.update(this.timer.median, this.timer.count);
 
     if (this.clock.step % 15 === 0) this.emit();
   }
@@ -608,6 +776,6 @@ export class Engine {
     };
   }
 
-  get deviceRef() { return this.device; }
   get currentTier() { return this.tier; }
+  get seededAgents() { return this.seeded; }
 }

@@ -110,14 +110,25 @@ export class QualityGovernor {
   private cooldown = 0;
   private consecutiveGood = 0;
 
+  /**
+   * The ceiling defaults to the starting count, not AGENT_MAX. The engine only
+   * ever seeds agent state up to the ceiling, so a governor allowed to ramp past
+   * it would dispatch over uninitialised buffer memory — every one of those
+   * agents reads position (0,0), angle 0, role 0, which deposits a hard bright
+   * blob at the map origin. Making "never exceed what you started with" the
+   * default keeps that impossible by construction rather than by remembering to
+   * call setCeiling().
+   */
   constructor(
     public agents: number,
-    private ceiling: number = AGENT_MAX,
+    private ceilingValue: number = agents,
   ) {}
 
+  get ceiling() { return this.ceilingValue; }
+
   setCeiling(n: number) {
-    this.ceiling = clampAgents(n);
-    if (this.agents > this.ceiling) this.agents = this.ceiling;
+    this.ceilingValue = clampAgents(n);
+    if (this.agents > this.ceilingValue) this.agents = this.ceilingValue;
   }
 
   /**
@@ -144,7 +155,7 @@ export class QualityGovernor {
       // Comfortably inside budget. Ramp cautiously, and only after sustained calm.
       this.consecutiveGood++;
       if (this.consecutiveGood >= 4) {
-        this.agents = clampAgents(Math.min(this.ceiling, this.agents * 1.12));
+        this.agents = clampAgents(Math.min(this.ceilingValue, this.agents * 1.12));
         this.consecutiveGood = 0;
         this.cooldown = 150;
       }
